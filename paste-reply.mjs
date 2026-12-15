@@ -8,8 +8,10 @@
  * Need Action / Rejected / Offer / Auto-confirmation / Noise / Unknown), matches
  * them to tracker rows, and prompts before touching data/applications.md — but
  * its only input is data/reply-candidates.json, and the only planned way to
- * populate that file is a Gmail scanner (#1583, unbuilt, requires OAuth
- * inbox-read access). This script is the alternative for anyone who doesn't
+ * populate that file is a Gmail reply scanner (#1583, unbuilt, requires OAuth
+ * inbox-read access). The bundled plugins/gmail reads job leads from a label
+ * into the pipeline; it does not write reply candidates. This script is the
+ * alternative for anyone who doesn't
  * want to grant any tool mailbox access but is willing to paste an email's
  * text themselves.
  *
@@ -38,20 +40,22 @@
  *
  * Env:
  *   CAREER_OPS_REPLY_CANDIDATES  override the output JSON path (used by tests;
- *                                 defaults to data/reply-candidates.json next to
- *                                 this script, matching reply-watch.mjs's default)
+ *                                 defaults to data/reply-candidates.json under
+ *                                 the data root, matching reply-watch.mjs's default)
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { renameSyncWithRetry } from './tracker-utils.mjs';
+import { writeFileAtomic } from './tracker-utils.mjs';
+import { withPipelineLock } from './pipeline-lock.mjs';
+import { getCareerOpsRoot } from './path-resolver.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
+import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CANDIDATES_PATH = process.env.CAREER_OPS_REPLY_CANDIDATES
-  || path.join(__dirname, 'data', 'reply-candidates.json');
+const DATA_ROOT = getCareerOpsRoot();
+export const CANDIDATES_PATH = process.env.CAREER_OPS_REPLY_CANDIDATES
+  || path.join(DATA_ROOT, 'data', 'reply-candidates.json');
 
 
 /**
@@ -110,31 +114,43 @@ export function normalizeCandidate({ subject, from, body }) {
 /**
  * Append a candidate to the candidates JSON file, creating the file/array if
  * missing, without disturbing any existing entries. Exported for direct unit
- * testing. Returns the total candidate count after the append.
+ * testing. Resolves to the total candidate count after the append.
  */
-export function appendCandidate(candidate, candidatesPath = CANDIDATES_PATH) {
-  let candidates = [];
-  if (fs.existsSync(candidatesPath)) {
-    let parsed;
-    try {
-      parsed = JSON.parse(fs.readFileSync(candidatesPath, 'utf-8'));
-    } catch (e) {
-      throw new Error(`Could not parse existing candidates file at ${candidatesPath}: ${e.message}`);
+export async function appendCandidate(candidate, candidatesPath = CANDIDATES_PATH) {
+  // The append is a read-modify-write of the whole array, so it is serialized
+  // behind the repo's shared lock (#4920). Unlocked, two overlapping runs —
+  // an agent pasting several replies as parallel tool calls — both read the
+  // same array and the later rename silently discarded the earlier entry.
+  // The read is INSIDE the lock for that reason: a snapshot taken before it
+  // is exactly the stale view that loses an entry.
+  //
+  // timeoutMs matches agent-inbox.mjs's add(), for the reason spelled out
+  // there (#2825): bursty writers on a retry-lottery lock need more than the
+  // shared 8s default, or the loss comes back as a LockTimeoutError.
+  return withPipelineLock(candidatesPath, () => {
+    let candidates = [];
+    if (fs.existsSync(candidatesPath)) {
+      let parsed;
+      try {
+        parsed = JSON.parse(fs.readFileSync(candidatesPath, 'utf-8'));
+      } catch (e) {
+        throw new Error(`Could not parse existing candidates file at ${candidatesPath}: ${e.message}`);
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error(`Existing candidates file at ${candidatesPath} is not a JSON array`);
+      }
+      candidates = parsed;
+    } else {
+      fs.mkdirSync(path.dirname(candidatesPath), { recursive: true });
     }
-    if (!Array.isArray(parsed)) {
-      throw new Error(`Existing candidates file at ${candidatesPath} is not a JSON array`);
-    }
-    candidates = parsed;
-  } else {
-    fs.mkdirSync(path.dirname(candidatesPath), { recursive: true });
-  }
-  candidates.push(candidate);
-  // Write-then-rename so an interrupted write (crash, signal, disk full)
-  // can never leave the real candidates file truncated/corrupted.
-  const tmpPath = `${candidatesPath}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(candidates, null, 2), 'utf-8');
-  renameSyncWithRetry(tmpPath, candidatesPath);
-  return candidates.length;
+    candidates.push(candidate);
+    // Write-then-rename so an interrupted write (crash, signal, disk full)
+    // can never leave the real candidates file truncated/corrupted — through
+    // writeFileAtomic's per-write temp name, not a fixed `<file>.tmp` that a
+    // writer outside this lock could rename out from under us.
+    writeFileAtomic(candidatesPath, JSON.stringify(candidates, null, 2));
+    return candidates.length;
+  }, { timeoutMs: 30_000 });
 }
 
 // Collect subject/from/body from stdin via a single readline.Interface and a
@@ -147,7 +163,7 @@ export function appendCandidate(candidate, candidatesPath = CANDIDATES_PATH) {
 // callback when the input isn't a real TTY — confirmed directly against this
 // Node build, not assumed. A single 'line' listener with manual state
 // tracking works identically on both TTY and piped/non-interactive stdin.
-function collectInteractive() {
+export function collectInteractive() {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   let stage = 'subject';
   let subject = '';
@@ -177,8 +193,9 @@ function collectInteractive() {
   });
 }
 
-function printHelp() {
-  console.log(`paste-reply.mjs — manual/no-Gmail input into the reply-watch.mjs pipeline (#1802)
+const KNOWN_FLAGS = ['--file', '--help', '-h'];
+
+const USAGE = `paste-reply.mjs — manual/no-Gmail input into the reply-watch.mjs pipeline (#1802)
 
 Usage:
   node paste-reply.mjs                  interactive: prompts for subject, from, body
@@ -196,25 +213,48 @@ If no Subject:/From: header lines are found, the whole file is treated as the bo
 Appends one normalized candidate to data/reply-candidates.json (creates it if
 missing; never overwrites or removes existing entries). Run
 \`node reply-watch.mjs\` afterward to classify it and review tracker updates —
-this script never runs reply-watch.mjs or touches data/applications.md itself.`);
-}
+this script never runs reply-watch.mjs or touches data/applications.md itself.`;
 
 async function main() {
   const args = process.argv.slice(2);
 
-  if (args.includes('--help') || args.includes('-h')) {
-    printHelp();
-    return;
+  // Without this, a mistyped --flie or an unrecognized flag fell through to
+  // the interactive prompt — a hang on a terminal, a confusing "no subject or
+  // body" under a pipe. valueFlags lets the `--file=path` form through:
+  // validateFlags splits on '=', and flagValue() reads what indexOf() cannot
+  // see. requireOperand keeps the missing-value message ("--file requires a
+  // value"), ahead of --help.
+  // requireOperand treats the empty equals form (`--file=`) as missing but not an
+  // empty separated operand, so `--file '' --help` printed the help at exit 0.
+  // Same condition, same message, and still ahead of --help.
+  if (args.some((a, i) => a === '--file' && args[i + 1] === '')) {
+    console.error('Error: --file requires a value');
+    process.exit(1);
   }
-
-  const fileIdx = args.indexOf('--file');
-  let input;
-  if (fileIdx !== -1) {
-    const filePath = args[fileIdx + 1];
-    if (!filePath) {
-      console.error('Error: --file requires a path argument.');
-      process.exit(1);
+  const isFlagToken = (a) => a.startsWith('--') || KNOWN_FLAGS.includes(a.split('=')[0]);
+  const unknownFlags = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--file') {
+      if (args[i + 1] !== undefined && !isFlagToken(args[i + 1])) i += 1;
+      continue;
     }
+    if (typeof a === 'string' && a.startsWith('-')) {
+      const flag = a.split('=')[0];
+      if (!KNOWN_FLAGS.includes(flag) || (a.includes('=') && flag !== '--file')) {
+        unknownFlags.push(a);
+      }
+    }
+  }
+  if (unknownFlags.length > 0) {
+    console.error(`Error: unrecognized flag(s): ${unknownFlags.join(', ')}. Valid flags: ${KNOWN_FLAGS.join(', ')}\n${USAGE}`);
+    process.exit(1);
+  }
+  validateFlags(args, KNOWN_FLAGS, USAGE, { valueFlags: ['--file'], requireOperand: true });
+
+  let input;
+  if (hasFlag(args, '--file')) {
+    const filePath = flagValue(args, '--file');
     if (!fs.existsSync(filePath)) {
       console.error(`Error: file not found: ${filePath}`);
       process.exit(1);
@@ -231,7 +271,7 @@ async function main() {
   }
 
   const candidate = normalizeCandidate(input);
-  const total = appendCandidate(candidate);
+  const total = await appendCandidate(candidate);
 
   const preview = candidate.body_snippet.length > 80
     ? `${candidate.body_snippet.slice(0, 80)}…`

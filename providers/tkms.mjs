@@ -28,6 +28,7 @@
 // radancy (#2487, #2921).
 import { decodeEntities } from './_html-entities.mjs';
 import { safeEncodeURIComponent } from './_safe-url.mjs';
+import { sleep } from './_http.mjs';
 
 const MAX_PAGES = 60; // safety cap on request count (60*20 = 1200 postings)
 const MAX_JOBS = 1000; // cap total postings pulled
@@ -35,21 +36,25 @@ const PAGE_DELAY_MS = 150; // polite pacing between page requests
 
 /** @param {import('./_types.js').PortalEntry} entry */
 export function resolveConfig(entry) {
+  if (!entry || typeof entry !== 'object') return null;
   const raw = entry.api || entry.careers_url || '';
+  if (typeof raw !== 'string' || !raw.trim()) return null;
   let u;
   try {
     u = new URL(raw);
   } catch {
     return null;
   }
-  if (u.protocol !== 'https:') return null;
-  const host = u.host.toLowerCase();
+  if (u.protocol !== 'https:' || u.username || u.password) return null;
+  const host = u.hostname.replace(/\.$/, '').toLowerCase();
   if (host !== 'jobs.tkmsgroup.com') return null;
+  // Only the validated hostname is kept: an input port never picks the service.
+  const origin = `https://${host}`;
   const block = entry.tkms && typeof entry.tkms === 'object' ? entry.tkms : {};
   const locale = typeof block.locale === 'string' ? block.locale : 'en';
   return {
-    origin: u.origin,
-    queryApi: `${u.origin}/api/filter/query`,
+    origin,
+    queryApi: `${origin}/api/filter/query`,
     subclient: typeof block.subclient === 'string' ? block.subclient : 'tkms',
     locale,
   };
@@ -118,7 +123,7 @@ export function parseQuery(json, cfg) {
     const d = item?.data;
     if (!d) continue;
     const id = d.id != null ? String(d.id) : '';
-    const title = decodeEntities(String(d.title || '').replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
+    const title = decodeEntities(String(d.title || '').replace(/<[^>]*(>?)/g, (tag, close) => (close ? ' ' : tag))).replace(/\s+/g, ' ').trim();
     if (!id || !title) continue;
     // A lone surrogate in id throws URIError out of encodeURIComponent and
     // aborts this loop; id is also the dedup key. Drop this row on a null.
@@ -147,6 +152,7 @@ export default {
   id: 'tkms',
 
   detect(entry) {
+    if (!entry || typeof entry !== 'object') return null;
     const url = entry.api || entry.careers_url || '';
     if (typeof url !== 'string') return null;
     return resolveConfig({ api: url }) ? { url } : null;
@@ -154,15 +160,15 @@ export default {
 
   async fetch(entry, ctx) {
     const cfg = resolveConfig(entry);
-    if (!cfg) throw new Error(`tkms: cannot resolve jobs host for ${entry.name}`);
+    if (!cfg) throw new Error(`tkms: cannot resolve jobs host for ${entry?.name || 'tkms'}`);
 
-    const wait = (ms) => (ctx.sleep ? ctx.sleep(ms) : new Promise((r) => setTimeout(r, ms)));
-    const maxPages = resolveMaxPages(entry);
+    const probeMax = Number(ctx?.maxPages) > 0 ? Math.max(1, Math.floor(Number(ctx.maxPages))) : MAX_PAGES;
+    const maxPages = Math.min(resolveMaxPages(entry), probeMax);
     const jobs = [];
     const seen = new Set();
 
     for (let page = 0; page < maxPages; page++) {
-      if (page > 0) await wait(PAGE_DELAY_MS);
+      if (page > 0) await sleep(PAGE_DELAY_MS, ctx);
       const json = await ctx.fetchJson(cfg.queryApi, {
         method: 'POST',
         redirect: 'error',

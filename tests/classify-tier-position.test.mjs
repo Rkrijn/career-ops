@@ -100,6 +100,40 @@ try {
   check('Junior Talent Director', 'senior');
   check('Junior Talent Lead', 'senior');
   check('Entry-Level Program Director', 'senior');
+  // The bridge noun in a later clause names the person the role sits beside:
+  // "Office of the Jr. Program Director" is where an intern works (#8922).
+  check('Intern, Office of the Jr. Program Director', 'intern');
+  // An entry-level role word of its own keeps its level when the new "Jr."
+  // bridge follows: an associate role in the director's office is not the
+  // director's (#8990 review).
+  check('Administrative Associate, Office of the Jr. Program Director', 'entry');
+  // An en or em dash separates clauses with or without spaces around it; only
+  // an unspaced hyphen is part of a word (#8922).
+  check('Intern—Office of the Jr. Program Director', 'intern');
+  check('Intern–Office of the Jr. Program Director', 'intern');
+  // The hyphen inside "Co-op" is part of the word, not a clause break, wherever
+  // it sits.
+  check('Co-op and Intern Program Director', 'senior');
+  check('Intern and Co-op Graduate Program Director', 'senior');
+  check('Jr. Analyst, Office of the Intern Program Director', 'entry');
+  check('Jr. Program Director', 'senior');
+  check('Jr. Program Coordinator', 'entry');
+  // A mid-level clause of its own blocks the bridge too: a role in a junior
+  // programme director's office is a mid-level role, not the director's (#8990 review).
+  check('Mid-level Analyst, Office of the Jr. Program Director', 'mid');
+  // A leading "Pleno" clause is the role's level, the way a leading
+  // "Associate" or "Mid-level" clause is (#8990 review).
+  check('Pleno, Office of the Jr. Program Director', 'mid');
+  // A hyphen separates clauses with whitespace on either side, not only on both.
+  check('Intern - Office of the Jr. Program Director', 'intern');
+  check('Intern- Office of the Jr. Program Director', 'intern');
+  // "Lead- Generation" is one phrase, so that hyphen is no clause break and the
+  // lead-generation exclusion still applies (#8990 review).
+  check('Intern Program Lead- Generation Specialist', 'intern');
+  check('Intern Program Lead - Generation Specialist', 'intern');
+  // The exception is only for "Lead": a hyphen after any other word still
+  // separates, so a generation director's office does not lift the title.
+  check('Intern Program Coordinator - Generation Director', 'intern');
 
   // ── Guard (b) scoping: bridge noun present but NO trailing senior noun → stays at level marker ──
   // These cases prove the guard does not overreach. Removing the trailing-noun
@@ -175,6 +209,21 @@ try {
   check('Junior Associate, Dean Witter', 'entry');
   check('Associate Counsel, Office of the General Counsel', 'entry');
   check('Associate Counsel - Office of General Counsel', 'entry');
+
+  // ── "Lead generation" and "senior living" name the work, not the level ──
+  check('Lead Generation Specialist', 'mid');
+  check('Lead Gen Representative', 'mid');
+  check('Lead-Generation Executive', 'mid');
+  check('Senior Living Sales Counselor', 'mid');
+  check('Intern Program, Lead Generation', 'intern');
+  check('Senior Lead Generation Specialist', 'senior');
+  check('Lead Generation Team Lead', 'senior');
+  check('Senior Living Community Director', 'senior');
+  check('Lead Generation Intern', 'intern');
+  check('Lead Generalist', 'senior');
+  check('Lead Gene Therapy Scientist', 'senior');
+  check('Lead Gen AI Engineer', 'senior');
+  check('Lead Gen-AI Engineer', 'senior');
 
 } catch (error) {
   fail(`classify-tier.mjs tests could not run: ${error.message}`);

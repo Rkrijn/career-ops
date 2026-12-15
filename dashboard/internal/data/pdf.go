@@ -28,15 +28,22 @@ type PDFManifestEntry struct {
 // report number are not indexed (the glob path covers them).
 type PDFManifest map[string]PDFManifestEntry
 
-// isSafeRepoRelativePath returns true iff p is a non-empty, non-absolute path
-// with no ".." traversal components. Used to reject crafted TSV rows before
-// they reach dashboard open/regenerate flows.
-func isSafeRepoRelativePath(p string) bool {
-	p = filepath.Clean(filepath.FromSlash(strings.TrimSpace(p)))
+// IsSafeRepoRelativePath returns true iff p is a non-empty, non-absolute path
+// with no ".." traversal components. Used to reject crafted TSV rows and
+// report-supplied paths before they reach dashboard open/regenerate flows.
+func IsSafeRepoRelativePath(p string) bool {
+	raw := strings.TrimSpace(p)
+	if raw == "" || strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "\\") || strings.ContainsRune(raw, '\x00') {
+		return false
+	}
+	if len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' {
+		return false
+	}
+	p = filepath.Clean(filepath.FromSlash(raw))
 	if p == "." || p == "" {
 		return false
 	}
-	if filepath.IsAbs(p) {
+	if filepath.IsAbs(p) || filepath.VolumeName(p) != "" {
 		return false
 	}
 	if p == ".." || strings.HasPrefix(p, ".."+string(filepath.Separator)) {
@@ -74,12 +81,40 @@ func (m PDFManifest) Lookup(app model.CareerApplication) (PDFManifestEntry, bool
 	return PDFManifestEntry{}, false
 }
 
-// LoadPDFEntriesByPath reads data/pdf-index.tsv and returns all entries indexed
+// PDFWorkspaceRoot returns the workspace owning the selected tracker. Manifest
+// artifact paths are relative to this root, even with an external index override.
+// Derive it before resolving symlinks so linking only data/ does not relocate output/.
+func PDFWorkspaceRoot(careerOpsPath string) string {
+	return pdfWorkspaceRootForTracker(resolveTrackerPath(careerOpsPath))
+}
+
+func pdfWorkspaceRootForTracker(tracker string) string {
+	root := filepath.Dir(tracker)
+	if filepath.Base(root) == "data" {
+		root = filepath.Dir(root)
+	}
+	return root
+}
+
+// resolvePDFIndexPath mirrors tracker-utils.mjs: an explicit override wins
+// (relative to cwd), otherwise the index follows the tracker workspace.
+func resolvePDFIndexPath(careerOpsPath string) string {
+	if override := os.Getenv("CAREER_OPS_PDF_INDEX"); override != "" {
+		return override
+	}
+	tracker := resolveTrackerPath(careerOpsPath)
+	if canonical, err := canonicalPath(tracker); err == nil {
+		tracker = canonical
+	}
+	return filepath.Join(pdfWorkspaceRootForTracker(tracker), "data", "pdf-index.tsv")
+}
+
+// LoadPDFEntriesByPath reads the selected PDF index and returns CV entries indexed
 // by their relative PDF path. Unlike LoadPDFManifest, this includes rows that
 // were generated without a --report flag. Later rows in the file win.
 func LoadPDFEntriesByPath(careerOpsPath string) map[string]PDFManifestEntry {
 	byPath := make(map[string]PDFManifestEntry)
-	raw, err := os.ReadFile(filepath.Join(careerOpsPath, "data", "pdf-index.tsv"))
+	raw, err := os.ReadFile(resolvePDFIndexPath(careerOpsPath))
 	if err != nil {
 		return byPath
 	}
@@ -92,16 +127,21 @@ func LoadPDFEntriesByPath(careerOpsPath string) map[string]PDFManifestEntry {
 		if len(fields) < 2 {
 			continue
 		}
+		// A report may have both a CV and a cover letter. Legacy rows without
+		// the sixth kind column are CVs, matching find.mjs's reader contract.
+		if len(fields) > 5 && strings.TrimSpace(fields[5]) == "cover" {
+			continue
+		}
 		entry := PDFManifestEntry{
 			ReportNumber: strings.TrimSpace(fields[0]),
 			PDFPath:      strings.TrimSpace(fields[1]),
 		}
-		if entry.PDFPath == "" || !isSafeRepoRelativePath(entry.PDFPath) {
+		if entry.PDFPath == "" || !IsSafeRepoRelativePath(entry.PDFPath) {
 			continue
 		}
 		if len(fields) > 2 {
 			entry.HTMLPath = strings.TrimSpace(fields[2])
-			if entry.HTMLPath != "" && !isSafeRepoRelativePath(entry.HTMLPath) {
+			if entry.HTMLPath != "" && !IsSafeRepoRelativePath(entry.HTMLPath) {
 				entry.HTMLPath = ""
 			}
 		}
@@ -116,14 +156,14 @@ func LoadPDFEntriesByPath(careerOpsPath string) map[string]PDFManifestEntry {
 	return byPath
 }
 
-// LoadPDFManifest reads data/pdf-index.tsv under careerOpsPath. A missing
+// LoadPDFManifest reads the selected workspace's PDF index. A missing
 // file is not an error — the manifest is optional and absent until the
 // first generate-pdf.mjs run that writes it. Later rows win over earlier
-// ones for the same report number, so regenerated PDFs supersede stale
+// CV rows for the same report number, so regenerated PDFs supersede stale
 // entries without any compaction step.
 func LoadPDFManifest(careerOpsPath string) PDFManifest {
 	manifest := make(PDFManifest)
-	raw, err := os.ReadFile(filepath.Join(careerOpsPath, "data", "pdf-index.tsv"))
+	raw, err := os.ReadFile(resolvePDFIndexPath(careerOpsPath))
 	if err != nil {
 		return manifest
 	}
@@ -137,13 +177,16 @@ func LoadPDFManifest(careerOpsPath string) PDFManifest {
 		if len(fields) < 2 {
 			continue
 		}
+		if len(fields) > 5 && strings.TrimSpace(fields[5]) == "cover" {
+			continue
+		}
 		entry := PDFManifestEntry{
 			ReportNumber: strings.TrimSpace(fields[0]),
 			PDFPath:      strings.TrimSpace(fields[1]),
 		}
 		if len(fields) > 2 {
 			entry.HTMLPath = strings.TrimSpace(fields[2])
-			if entry.HTMLPath != "" && !isSafeRepoRelativePath(entry.HTMLPath) {
+			if entry.HTMLPath != "" && !IsSafeRepoRelativePath(entry.HTMLPath) {
 				entry.HTMLPath = ""
 			}
 		}
@@ -153,7 +196,7 @@ func LoadPDFManifest(careerOpsPath string) PDFManifest {
 		if len(fields) > 4 {
 			entry.Date = strings.TrimSpace(fields[4])
 		}
-		if entry.ReportNumber == "" || entry.PDFPath == "" || !isSafeRepoRelativePath(entry.PDFPath) {
+		if entry.ReportNumber == "" || entry.PDFPath == "" || !IsSafeRepoRelativePath(entry.PDFPath) {
 			continue
 		}
 		manifest[normalizeReportKey(entry.ReportNumber)] = entry
@@ -164,6 +207,12 @@ func LoadPDFManifest(careerOpsPath string) PDFManifest {
 // rePDFDate extracts the trailing YYYY-MM-DD stamp from generated CV
 // filenames (cv-{candidate}-{slug}-{date}.pdf).
 var rePDFDate = regexp.MustCompile(`(\d{4}-\d{2}-\d{2})\.pdf$`)
+
+// reOverflowDraft matches the sibling draft generate-pdf.mjs writes when a
+// render runs over its page budget: {name}.overflow.pdf, then .overflow-2.pdf
+// and so on when that name is taken. The draft is the version the budget
+// rejected, kept for inspection only, and is never the PDF to open (#6377).
+var reOverflowDraft = regexp.MustCompile(`\.overflow(-\d+)?\.pdf$`)
 
 // ResolvePDFs returns candidate PDF paths (relative to careerOpsPath) for an
 // application, best match first.
@@ -197,6 +246,9 @@ func ResolvePDFs(careerOpsPath string, app model.CareerApplication, manifest PDF
 	var matches []string
 	for _, p := range globbed {
 		base := strings.ToLower(filepath.Base(p))
+		if reOverflowDraft.MatchString(base) {
+			continue
+		}
 		if matchesCompanySlug(base, slug) {
 			if rel, err := filepath.Rel(careerOpsPath, p); err == nil {
 				matches = append(matches, filepath.ToSlash(rel))

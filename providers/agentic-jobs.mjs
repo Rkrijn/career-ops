@@ -2,6 +2,9 @@
 /** @typedef {import('./_types.js').Provider} Provider */
 
 import { decodeEntities } from './_html-entities.mjs';
+import { replaceScriptStyleBlocks } from './_html-to-text.mjs';
+import { sleep } from './_http.mjs';
+import { countryName } from './_country.mjs';
 
 // Agentic Engineering Jobs provider — queries the site's public, documented
 // REST API instead of scraping HTML. The previous scraper parsed
@@ -22,19 +25,20 @@ import { decodeEntities } from './_html-entities.mjs';
 // scan.mjs's location_filter. The rare posting without one falls back to the
 // ISO `countries` array, decoded to country names.
 //
-// Rate limit: 30 requests/60s per IP (documented in the OpenAPI info block).
-// PAGE_DELAY_MS paces requests comfortably under that even for the largest
-// boards; MAX_PAGES is a hard stop regardless.
-//
-// Wire in via a `job_boards:` entry with `provider: agentic-jobs`.
+// RETIRED (#7887): agentic-engineering-jobs.com has had no deployment since
+// 2026-11-22. Every path, the API and openapi.json included, answers Vercel's
+// DEPLOYMENT_NOT_FOUND 404. fetch() now throws an explanation without making a
+// request. detect() still matches `provider: agentic-jobs` so an old entry gets
+// that message, and the parsing helpers below stay as they were in case the
+// site comes back.
 
 const SITE_ORIGIN = 'https://agentic-engineering-jobs.com';
 const API_BASE = `${SITE_ORIGIN}/api/v1`;
+const RETIRED_MESSAGE =
+  'agentic-jobs: agentic-engineering-jobs.com no longer serves a site (every path returns ' +
+  'Vercel DEPLOYMENT_NOT_FOUND, 404, #7887). Remove `provider: agentic-jobs` from portals.yml, ' +
+  'or set `enabled: false`, until the site is back. See docs/SUPPORTED_JOB_BOARDS.md.';
 const TRUSTED_HOST = 'agentic-engineering-jobs.com';
-const PAGE_SIZE = 50; // fixed by the API (meta.per_page)
-const MAX_PAGES = 40; // safety cap on request count (40*50 = 2000 postings)
-const MAX_JOBS = 2000;
-const PAGE_DELAY_MS = 2100; // stays under the documented 30 req/60s limit
 
 /** @param {string} url */
 function assertAgenticUrl(url) {
@@ -51,22 +55,9 @@ function assertAgenticUrl(url) {
   return url;
 }
 
-const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
-
-/**
- * Resolve a two-letter ISO country code to an English name. Returns '' for
- * anything that isn't a resolvable two-letter code. Exported for tests.
- * @param {unknown} code
- */
-export function countryName(code) {
-  if (typeof code !== 'string' || !/^[A-Za-z]{2}$/.test(code)) return '';
-  try {
-    const name = regionNames.of(code.toUpperCase());
-    return name && name !== code.toUpperCase() ? name : '';
-  } catch {
-    return '';
-  }
-}
+// countryName lives in _country.mjs (shared with gem.mjs); re-exported here
+// because this provider's tests import it from this module.
+export { countryName };
 
 /**
  * Strip tags (dropping script/style content entirely) and decode entities,
@@ -77,8 +68,8 @@ export function countryName(code) {
  */
 export function stripHtml(html) {
   if (typeof html !== 'string' || !html) return '';
-  const noMedia = html.replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, ' ');
-  return decodeEntities(noMedia.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+  const noMedia = replaceScriptStyleBlocks(html, ' ');
+  return decodeEntities(noMedia.replace(/<([^>]*)(>?)/g, (tag, body, close) => (close && body ? ' ' : tag))).replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -154,44 +145,9 @@ export default {
     return entry?.provider === 'agentic-jobs' ? { url: SITE_ORIGIN } : null;
   },
 
-  async fetch(_entry, ctx) {
-    const wait = (ms) => (ctx.sleep ? ctx.sleep(ms) : new Promise((r) => setTimeout(r, ms)));
-    const jobs = [];
-    const seen = new Set();
-    let total = null;
-
-    for (let page = 1; page <= MAX_PAGES; page++) {
-      if (page > 1) await wait(PAGE_DELAY_MS);
-      const url = assertAgenticUrl(`${API_BASE}/jobs?page=${page}`);
-      const json = await ctx.fetchJson(url, { redirect: 'error', headers: { accept: 'application/json' } });
-      // A missing/non-array `data` is a response-shape change, not a legitimate
-      // empty page (the API returns `data: []` for that) — fail loudly instead
-      // of silently truncating whatever pages were already collected.
-      if (!json || !Array.isArray(json.data)) {
-        throw new Error(`agentic-jobs: unexpected API response shape on page ${page} — "data" is missing or not an array`);
-      }
-      const records = json.data;
-      if (total === null) total = typeof json.meta?.total === 'number' ? json.meta.total : null;
-      // Trust the API's own reported page size over our constant, in case it
-      // ever differs from the documented default.
-      const effectivePageSize = typeof json.meta?.per_page === 'number' && json.meta.per_page > 0 ? json.meta.per_page : PAGE_SIZE;
-
-      for (const record of records) {
-        const job = normalizeAgenticJob(record);
-        if (job && !seen.has(job.url)) {
-          seen.add(job.url);
-          jobs.push(job);
-        }
-      }
-
-      if (jobs.length >= MAX_JOBS) break;
-      if (records.length < effectivePageSize) break; // short page — last one
-      if (total !== null && page * effectivePageSize >= total) break;
-    }
-
-    if (jobs.length === 0) {
-      throw new Error('agentic-jobs: parsed 0 jobs from the API — the response shape likely changed');
-    }
-    return jobs.slice(0, MAX_JOBS);
+  async fetch() {
+    // No request on purpose: the host has no deployment, so a call can only
+    // come back as a bare 404 that says nothing about the cause.
+    throw new Error(RETIRED_MESSAGE);
   },
 };

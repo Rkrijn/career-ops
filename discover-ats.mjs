@@ -31,11 +31,13 @@
  * Issue #1864 — github.com/career-ops-hq/career-ops
  */
 
-import { readFileSync, existsSync, writeFileSync } from 'fs';
+import { readFileSync, existsSync, writeFileSync, rmSync } from 'fs';
+import { randomUUID } from 'crypto';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
-import * as yaml from 'js-yaml';
+import { loadYaml } from './lib/yaml-document.mjs';
 import { renameSyncWithRetry } from './tracker-utils.mjs';
+import { withPipelineLock } from './pipeline-lock.mjs';
 
 import { makeHttpCtx, isRefusedRedirectError } from './providers/_http.mjs';
 import greenhouse from './providers/greenhouse.mjs';
@@ -52,16 +54,26 @@ import rippling from './providers/rippling.mjs';
 import joinProvider from './providers/join.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { getCareerOpsRoot } from './path-resolver.mjs';
+import { DEFAULT_SMALL_THRESHOLD, isSmallBoard, smallBoardDetail } from './lib/small-board.mjs';
+import { findBlacklistEntry, loadBlacklist } from './scan.mjs';
+import { BOARD_URL_BUILDERS, SLUG_RE } from './lib/ats-board-url.mjs';
 
 const CAREER_OPS = dirname(fileURLToPath(import.meta.url));
 const DATA_ROOT = getCareerOpsRoot();
 const PORTALS_PATH = process.env.CAREER_OPS_PORTALS || join(DATA_ROOT, 'portals.yml');
+const BLACKLIST_PATH = process.env.CAREER_OPS_BLACKLIST || join(DATA_ROOT, 'data', 'blacklist.md');
 
 // Safe charset for a slug that will be interpolated into an ATS URL. Consistent
 // with the SLUG_RE guard in scan-ats-full.mjs and seeds/vc-portfolios.mjs — a
 // tampered or malformed input can never inject unexpected characters into a URL.
 // Mixed case is intentional: Ashby boards are case-sensitive (AlephAlpha, DeepL).
-export const SLUG_RE = /^[A-Za-z0-9._-]+$/;
+// Defined in lib/ats-board-url.mjs next to the URL builders it guards.
+export { SLUG_RE };
+
+// The canonical board URL of a registry row ({ats, region, board, workday_host}),
+// built by the same functions VENDORS uses below. employers/ keys every
+// row on it.
+export { buildBoardUrl } from './lib/ats-board-url.mjs';
 
 // Bounded concurrency for live probes — lower than scan-ats-full.mjs's 20
 // because Ashby's provider holds a ~30s connection per board.
@@ -85,23 +97,25 @@ const DEFAULT_CONCURRENCY = 8;
 // present. Those hosts are matched lowercase-only by their providers, so their
 // buildUrl lowercases the slug rather than emitting a URL the provider would
 // then reject (Ashby is the reason slugs are not lowercased globally: its boards
-// are case-sensitive).
+// are case-sensitive). The buildUrl functions live in lib/ats-board-url.mjs, so
+// the employer registry builds its canonical URLs with exactly these.
 const lower = (s) => String(s).toLowerCase();
+const B = BOARD_URL_BUILDERS;
 
 const VENDORS = {
-  gh:    { id: 'greenhouse', provider: greenhouse, host: 'job-boards.greenhouse.io', buildUrl: (s) => `https://job-boards.greenhouse.io/${s}`, api: (s) => `https://boards-api.greenhouse.io/v1/boards/${s}/jobs` },
-  ashby: { id: 'ashby',      provider: ashby,      host: 'jobs.ashbyhq.com',        buildUrl: (s) => `https://jobs.ashbyhq.com/${s}` },
-  lever: { id: 'lever',      provider: lever,      host: 'jobs.lever.co',           buildUrl: (s) => `https://jobs.lever.co/${s}` },
+  gh:    { id: 'greenhouse', provider: greenhouse, host: 'job-boards.greenhouse.io', buildUrl: B.greenhouse, api: (s) => `https://boards-api.greenhouse.io/v1/boards/${s}/jobs` },
+  ashby: { id: 'ashby',      provider: ashby,      host: 'jobs.ashbyhq.com',        buildUrl: B.ashby },
+  lever: { id: 'lever',      provider: lever,      host: 'jobs.lever.co',           buildUrl: B.lever },
 
   // Long tail, probed only after the three above miss (see VENDOR_ORDER).
-  workable:        { id: 'workable',        provider: workable,        host: 'apply.workable.com',          buildUrl: (s) => `https://apply.workable.com/${s}` },
-  smartrecruiters: { id: 'smartrecruiters', provider: smartrecruiters, host: 'careers.smartrecruiters.com', buildUrl: (s) => `https://careers.smartrecruiters.com/${s}` },
-  rippling:        { id: 'rippling',        provider: rippling,        host: 'ats.rippling.com',            buildUrl: (s) => `https://ats.rippling.com/${s}/jobs` },
-  join:            { id: 'join',            provider: joinProvider,            host: 'join.com',                    buildUrl: (s) => `https://join.com/companies/${s}` },
-  recruitee:       { id: 'recruitee',       provider: recruitee,       hostFor: (s) => `${lower(s)}.recruitee.com`,  buildUrl: (s) => `https://${lower(s)}.recruitee.com` },
-  breezy:          { id: 'breezy',          provider: breezy,          hostFor: (s) => `${lower(s)}.breezy.hr`,      buildUrl: (s) => `https://${lower(s)}.breezy.hr` },
-  bamboohr:        { id: 'bamboohr',        provider: bamboohr,        hostFor: (s) => `${lower(s)}.bamboohr.com`,   buildUrl: (s) => `https://${lower(s)}.bamboohr.com` },
-  pinpoint:        { id: 'pinpoint',        provider: pinpoint,        hostFor: (s) => `${lower(s)}.pinpointhq.com`, buildUrl: (s) => `https://${lower(s)}.pinpointhq.com` },
+  workable:        { id: 'workable',        provider: workable,        host: 'apply.workable.com',          buildUrl: B.workable },
+  smartrecruiters: { id: 'smartrecruiters', provider: smartrecruiters, host: 'careers.smartrecruiters.com', buildUrl: B.smartrecruiters },
+  rippling:        { id: 'rippling',        provider: rippling,        host: 'ats.rippling.com',            buildUrl: B.rippling },
+  join:            { id: 'join',            provider: joinProvider,            host: 'join.com',                    buildUrl: B.join },
+  recruitee:       { id: 'recruitee',       provider: recruitee,       hostFor: (s) => `${lower(s)}.recruitee.com`,  buildUrl: B.recruitee },
+  breezy:          { id: 'breezy',          provider: breezy,          hostFor: (s) => `${lower(s)}.breezy.hr`,      buildUrl: B.breezy },
+  bamboohr:        { id: 'bamboohr',        provider: bamboohr,        hostFor: (s) => `${lower(s)}.bamboohr.com`,   buildUrl: B.bamboohr },
+  pinpoint:        { id: 'pinpoint',        provider: pinpoint,        hostFor: (s) => `${lower(s)}.pinpointhq.com`, buildUrl: B.pinpoint },
 };
 // Slug-resolvable vendors, probed in order for each company (first match wins).
 // Probe order is also a cost decision. resolveCompany probes candidates in this
@@ -124,10 +138,12 @@ const WORKDAY_INSTANCES = ['wd1', 'wd2', 'wd3', 'wd5', 'wd10', 'wd12', 'wd101', 
 const USAGE = `Usage:
   node discover-ats.mjs --in companies.yml            # PREVIEW — resolve + print entries, write nothing
   node discover-ats.mjs --in companies.yml --write    # opt in: append resolved entries to portals.yml
+  node discover-ats.mjs --in companies.yml --dry-run  # preview, even next to --write
   node discover-ats.mjs Stripe Ramp Mollie            # company names as positional args
   node discover-ats.mjs --in companies.yml --summary  # human-readable table
   node discover-ats.mjs --in companies.yml --vendors gh,ashby,lever  # restrict probes
   node discover-ats.mjs --in companies.yml --vendors workday         # Workday only
+  node discover-ats.mjs --in companies.yml --small-threshold 10  # what counts as a small board (default ${DEFAULT_SMALL_THRESHOLD}, 0 = off)
   node discover-ats.mjs --self-test                   # inline test suite
   node discover-ats.mjs --help                        # print this usage block
 
@@ -203,7 +219,7 @@ export function parseCompanyInput(rawYaml, cliNames = []) {
     // object. parseWorkdayHint validates the contents downstream. Warn on a
     // present-but-wrong-typed value (e.g. a number) so it isn't dropped silently.
     if (typeof raw.workday === 'string' && raw.workday.trim()) entry.workday = raw.workday.trim();
-    else if (raw.workday && typeof raw.workday === 'object') entry.workday = raw.workday;
+    else if (raw.workday && typeof raw.workday === 'object' && !Array.isArray(raw.workday)) entry.workday = raw.workday;
     else if (raw.workday !== undefined && raw.workday !== null && raw.workday !== '') {
       warnings.push(`${origin}: ignored "workday" hint for "${name}" — expected a URL string or {tenant, site} object`);
     }
@@ -213,7 +229,7 @@ export function parseCompanyInput(rawYaml, cliNames = []) {
   if (rawYaml && rawYaml.trim()) {
     let doc;
     try {
-      doc = yaml.load(rawYaml);
+      doc = loadYaml(rawYaml);
     } catch (err) {
       warnings.push(`input: malformed YAML — ${err.message}`);
       doc = null;
@@ -324,42 +340,37 @@ const WORKDAY_SEGMENT_RE = /^[A-Za-z0-9_-]+$/;
  * @returns {{tenant:string, instance:string|null, site:string}|null}
  */
 export function parseWorkdayHint(company) {
+  if (!company || typeof company !== 'object') return null;
   const clean = (v) => (typeof v === 'string' && WORKDAY_SEGMENT_RE.test(v) ? v : null);
 
   // 1. Explicit object form.
-  if (company.workday && typeof company.workday === 'object') {
+  if (company.workday && typeof company.workday === 'object' && !Array.isArray(company.workday)) {
     const tenant = clean(company.workday.tenant);
     const site = clean(company.workday.site);
     const instance = clean(company.workday.instance);
     if (tenant && site) return { tenant, instance: instance || null, site };
   }
 
-  // 2. URL form — check every field that might carry a Workday link. No
-  // substring pre-filter here (CodeQL js/incomplete-url-substring-sanitization):
-  // the anchored regexes below are the actual gate and already reject anything
-  // that isn't a well-formed *.myworkdayjobs.com URL.
+  // 2. URL form — parse through new URL so scheme/userinfo/trailing-dot/case
+  // variations are checked reliably before extracting tenant/instance/site.
   const urlCandidates = [company.workday, company.careers_url, company.website]
     .filter((v) => typeof v === 'string');
   for (const raw of urlCandidates) {
-    // A CXS endpoint carries the site one level deeper, behind /wday/cxs/{tenant}/.
-    // It also matches the careers-page pattern below, which captures the literal
-    // `wday` as the site — here that lands in a generated portals.yml entry as
-    // `careers_url: https://{tenant}.{instance}.myworkdayjobs.com/wday`, a
-    // plausible-looking line for a board that doesn't exist (#3498). Checked
-    // first, same as providers/workday.mjs resolveEndpoint().
-    // Both patterns are anchored: unanchored, they match a Workday URL embedded
-    // anywhere in the candidate (e.g. `https://evil.example/r?next=https://acme
-    // .wd5.myworkdayjobs.com/Careers`), so a redirect wrapper silently yields
-    // coordinates for whatever tenant it carries. Anchoring is also what the
-    // comment above has always claimed this gate does.
-    const cxs = raw.match(/^https?:\/\/([\w-]+)\.(wd[\w-]*)\.myworkdayjobs\.com\/wday\/cxs\/[\w-]+\/([^/?#]+)(?:\/jobs)?(?:[/?#]|$)/);
-    // The tenant comes from the host, not from the /wday/cxs/{tenant}/ segment:
-    // these coordinates rebuild a careers URL host-first (buildWorkdayCandidates),
-    // and the host is what has to stay reachable.
-    const m = cxs
-      || raw.match(/^https?:\/\/([\w-]+)\.(wd[\w-]*)\.myworkdayjobs\.com\/(?:[a-z]{2}-[A-Z]{2}\/)?([^/?#]+)/);
+    let u;
+    try {
+      u = new URL(raw.trim());
+    } catch {
+      continue;
+    }
+    if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password) continue;
+    const host = u.hostname.replace(/\.$/, '').toLowerCase();
+    const hostMatch = host.match(/^([\w-]+)\.(wd[\w-]*)\.myworkdayjobs\.com$/);
+    if (!hostMatch) continue;
+    const [, tenant, instance] = hostMatch;
+    const cxs = u.pathname.match(/^\/wday\/cxs\/[\w-]+\/([^/?#]+)(?:\/jobs)?(?:\/|$)/);
+    const m = cxs || u.pathname.match(/^\/(?:[a-z]{2}-[A-Z]{2}\/)?([^/?#]+)/);
     if (!m) continue;
-    const [, tenant, instance, site] = m;
+    const site = m[1];
     if (clean(tenant) && clean(instance) && clean(site)) {
       return { tenant, instance, site };
     }
@@ -383,18 +394,41 @@ export function buildWorkdayCandidates(coords) {
   }));
 }
 
+const YAML_LITERAL_RE = /^(?:true|false|yes|no|on|off|null|~|\.inf|[+-]\.inf|\.nan|[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|0x[0-9a-f]+|0o[0-7]+)$/i;
+
 /**
- * Quote a YAML scalar only when it needs it. Bare values stay bare (matching the
- * existing hand-written portals.yml style); values with YAML-special characters
- * are double-quoted and escaped.
+ * Quote and escape a YAML scalar when needed so user/API values can never split
+ * YAML lines via control characters, inject sibling keys, or coerce into booleans/numbers.
  * @param {string} value
  * @returns {string}
  */
 export function yamlScalar(value) {
   const s = String(value ?? '');
-  const needsQuote = s === '' || /^[\s]|[\s]$/.test(s) || /[:#"'{}\[\],&*!|>%@`]/.test(s);
+  const needsQuote = s === ''
+    || /^[\s]|[\s]$/.test(s)
+    || /[\x00-\x1f\x7f-\x9f]/.test(s)
+    || /[:#"'{}\[\],&*!|>%@`]/.test(s)
+    || /^[-?]/.test(s)
+    || YAML_LITERAL_RE.test(s);
   if (!needsQuote) return s;
-  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  const escaped = s
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return `"${escaped}"`;
+}
+
+function yamlSafeInlineValue(value) {
+  const s = String(value ?? '');
+  // Keep clean URLs/identifiers unquoted verbatim while quoting anything with
+  // whitespace, control characters, comments (#), or leading YAML syntax chars.
+  if (!s || /[\s#"'{}\[\]\x00-\x1f\x7f-\x9f]/.test(s) || /^[-?:,*!&|>%@`]/.test(s)) {
+    return yamlScalar(s);
+  }
+  return s;
 }
 
 /**
@@ -410,12 +444,30 @@ export function yamlScalar(value) {
  */
 export function renderPortalEntry(match) {
   const lines = [`  - name: ${yamlScalar(match.name)}`];
-  lines.push(`    careers_url: ${match.careers_url}`);
-  if (match.api) lines.push(`    api: ${match.api}`);
-  if (match.provider) lines.push(`    provider: ${match.provider}`);
+  lines.push(`    careers_url: ${yamlSafeInlineValue(match.careers_url)}`);
+  if (match.api) lines.push(`    api: ${yamlSafeInlineValue(match.api)}`);
+  if (match.provider) lines.push(`    provider: ${yamlSafeInlineValue(match.provider)}`);
   lines.push(`    enabled: true`);
   if (match.notes) lines.push(`    notes: ${yamlScalar(match.notes)}`);
+  // A comment, not a key: portals.yml still parses to the same fields, but the
+  // user sees the prompt next to the entry when they open the file (#4772).
+  if (match.smallBoard) lines.push(`    # verify: ${smallBoardDetail(match.jobCount)}`);
   return '\n' + lines.join('\n') + '\n';
+}
+
+/**
+ * Flag resolved boards that list few postings. Purely advisory: it adds a
+ * `smallBoard: true` field and never changes what resolves (#4772).
+ *
+ * @param {any[]} resolved
+ * @param {number} [threshold]
+ * @returns {any[]} the same array, entries mutated in place
+ */
+export function flagSmallBoards(resolved, threshold = DEFAULT_SMALL_THRESHOLD) {
+  for (const r of resolved) {
+    if (isSmallBoard(r.jobCount, threshold)) r.smallBoard = true;
+  }
+  return resolved;
 }
 
 /** Normalize a careers_url/api for dedupe comparison: lowercase, strip trailing slash. */
@@ -472,31 +524,70 @@ export function dedupeAgainstPortals(matches, existingEntries) {
  */
 export function insertIntoTrackedCompanies(fileText, snippets) {
   if (!snippets.length) return fileText;
-  const block = snippets.join('');
+  let block = snippets.join('');
 
-  const header = fileText.match(/^tracked_companies:[ \t]*$/m);
+  // The header line as a user can legitimately write it: bare, with a trailing
+  // comment, or as an empty flow list (`tracked_companies: []`). The last two
+  // used to miss this match, so a SECOND `tracked_companies:` key was appended
+  // to the file, which no YAML parser accepts.
+  const header = fileText.match(/^tracked_companies:[ \t]*(?:\[[ \t]*\][ \t]*)?(?:#[^\n]*)?$/m);
   if (!header) {
     // No block at all — append a fresh one at EOF.
     const sep = fileText.endsWith('\n') ? '\n' : '\n\n';
     return `${fileText}${sep}tracked_companies:${block}`;
   }
 
+  // An empty flow list becomes the block form; its trailing comment stays.
+  const headerText = header[0].replace(/^(tracked_companies:)[ \t]*\[[ \t]*\]/, '$1');
   const headerEnd = header.index + header[0].length; // index of the newline after the header
   const rest = fileText.slice(headerEnd);
   // Find the block's end: the next top-level key (a line starting with a
   // non-space, non-# char and containing a colon). Comments and indented lines
   // stay in-block. `m` anchors ^ to line starts; the leading \n keeps us from
-  // matching the header line itself.
-  const boundary = rest.match(/\n[^\s#][^\n]*:/);
-  const insertAt = boundary ? headerEnd + boundary.index : fileText.length;
+  // matching the header line itself. A list item written at column 0 (`- name:`,
+  // valid YAML and what some YAML emitters produce) is part of the block, not a
+  // key, so a line that starts a sequence entry is never the boundary.
+  const boundary = rest.match(/\n(?!-(?:[ \t]|\r?\n|$))[^\s#][^\n]*:/);
+  const blockEnd = boundary ? headerEnd + boundary.index : fileText.length;
 
-  let before = fileText.slice(0, insertAt);
-  const after = fileText.slice(insertAt);
+  // Match the indentation of the entries already there: our snippets are
+  // indented for the template's two-space style, and a sequence whose entries
+  // sit at two different indents is not valid YAML.
+  const firstItem = fileText.slice(headerEnd, blockEnd).match(/\n([ ]*)-[ \t]/);
+  if (firstItem && firstItem[1].length !== 2) {
+    const shift = firstItem[1].length - 2;
+    block = block.replace(/^( *)(\S)/gm, (_m, spaces, ch) => (
+      shift > 0 ? `${' '.repeat(shift)}${spaces}${ch}` : `${spaces.slice(Math.min(-shift, spaces.length))}${ch}`
+    ));
+  }
+
+  let before = fileText.slice(0, header.index) + headerText + fileText.slice(headerEnd, blockEnd);
+  const after = fileText.slice(blockEnd);
   // Trim trailing blank lines that belong to the block so our leading-newline
   // snippets don't stack extra blank lines before the next key.
-  before = before.replace(/\n[ \t]*(?=\n*$)/g, (m2, off) => (off >= headerEnd ? '\n' : m2));
+  const bodyStart = header.index + headerText.length;
+  before = before.replace(/\n[ \t]*(?=\n*$)/g, (m2, off) => (off >= bodyStart ? '\n' : m2));
 
   return before + block + after;
+}
+
+/**
+ * Whether a spliced portals.yml text still parses and carries exactly the
+ * expected number of tracked_companies entries. The text splice above works on
+ * lines, not on the YAML, so --write checks its own output before replacing the
+ * user's file.
+ *
+ * @param {string} text
+ * @param {number} expectedCount
+ * @returns {boolean}
+ */
+export function splicedCorrectly(text, expectedCount) {
+  try {
+    const doc = loadYaml(text);
+    return Array.isArray(doc?.tracked_companies) && doc.tracked_companies.length === expectedCount;
+  } catch {
+    return false;
+  }
 }
 
 // ── Network functions (separated from pure logic, like vc-portfolios.mjs) ──
@@ -551,6 +642,21 @@ export async function probeVendor(company, candidate, ctx) {
  */
 export function isDefinitiveAbsence(probeError) {
   return probeError?.httpStatus === 404 || probeError?.httpStatus === 410;
+}
+
+/**
+ * Whether an EMPTY answer to a slug probe establishes nothing, for a candidate
+ * URL that buildCandidateUrls built. SmartRecruiters' public postings API
+ * answers 200 with totalFound:0 for ANY slug, including one that does not
+ * exist (#4179), so an empty SmartRecruiters probe is not a board. The other
+ * probed vendors refuse an unknown slug. resolveCompany and
+ * confirm-at-employer.mjs both apply it.
+ *
+ * @param {string} careersUrl
+ * @returns {boolean}
+ */
+export function emptyProbeProvesNothing(careersUrl) {
+  try { return new URL(careersUrl).hostname === VENDORS.smartrecruiters.host; } catch { return false; }
 }
 
 /**
@@ -639,7 +745,21 @@ export async function resolveCompany(company, { vendors = VENDOR_ORDER, ctx, inc
       if (cfg.api) resolved.api = cfg.api(candidate.slug);
       return { resolved };
     }
-    if (result.status === 'empty') {
+    if (result.status === 'empty' && emptyProbeProvesNothing(candidate.careers_url)) {
+      // SmartRecruiters' public postings API answers 200 with totalFound:0
+      // for ANY slug, including one that does not exist — unlike every other
+      // probed vendor, "empty" here establishes nothing. Counting it in
+      // emptyBoards let a single phantom hit outrank a real "not found"
+      // verdict from every other vendor, since emptyBoards is checked first
+      // in the reason ladder below: an unmatched company name would read as
+      // "board(s) found but currently list 0 jobs — re-run later", advising
+      // a retry that can never produce a different answer (#4179). Silently
+      // excluded from both emptyBoards and errors[] — the vendor still shows
+      // up in triedVendors, it just contributes no verdict either way. The
+      // accepted cost: a genuinely existing SmartRecruiters board with zero
+      // OPEN postings right now also reads as "not found" instead of "found,
+      // empty" — cheaper than every unmatched name reading as "found".
+    } else if (result.status === 'empty') {
       emptyBoards.push({ vendor: candidate.vendor, careers_url: candidate.careers_url });
     } else {
       /** @type {any} */
@@ -748,6 +868,43 @@ export async function resolveCompany(company, { vendors = VENDOR_ORDER, ctx, inc
   return { unresolved };
 }
 
+/**
+ * Split companies on the user's do-not-apply list (data/blacklist.md) away from
+ * the rest, using scan.mjs's own findBlacklistEntry so discovery and scanning
+ * agree on what is blacklisted. Before probing, a company is checked by name and
+ * by every URL it carries (a Workday URL hint AND `website`: either one can be
+ * the host a domain-scope entry names); after probing, `urlsOf` lets the caller
+ * re-check a resolved board's careers_url. A blacklisted company is never
+ * written to portals.yml: scan.mjs would drop every posting from it anyway.
+ *
+ * @returns {{allowed:any[], blacklisted:{name:string, entry:string, reason:string}[]}}
+ */
+export function partitionBlacklisted(companies, blacklist, urlsOf = (c) => [typeof c.workday === 'string' ? c.workday : null, c.website]) {
+  const allowed = [];
+  const blacklisted = [];
+  for (const c of companies) {
+    const urls = urlsOf(c).filter(Boolean).map(asBlacklistUrl);
+    let hit = null;
+    for (const url of urls.length ? urls : ['']) {
+      hit = findBlacklistEntry(blacklist, c.name, url);
+      if (hit) break;
+    }
+    if (hit) blacklisted.push({ name: c.name, entry: hit.company, reason: hit.reason });
+    else allowed.push(c);
+  }
+  return { allowed, blacklisted };
+}
+
+/**
+ * The input format documents a bare `website: mollie.com`, which `new URL()`
+ * inside findBlacklistEntry rejects, so a scheme-less value would never reach a
+ * domain-scope entry. Give it one; a value that already has a scheme is kept.
+ */
+function asBlacklistUrl(value) {
+  const v = String(value).trim();
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? v : `https://${v}`;
+}
+
 /** Bounded-concurrency map (mirrors scan-ats-full.mjs parallelEach; not exported there). */
 async function parallelEach(items, limit, fn) {
   let i = 0;
@@ -781,10 +938,10 @@ export async function runDiscovery(companies, { vendors = VENDOR_ORDER, ctx, con
 
 // ── Summary output ────────────────────────────────────────────────────
 
-function printSummary({ resolved, unresolved, duplicates }) {
+function printSummary({ resolved, unresolved, duplicates, blacklisted = [] }) {
   console.log(`\n${'='.repeat(78)}`);
   console.log('  ATS Discovery — career-ops');
-  console.log(`  resolved: ${resolved.length} | unresolved: ${unresolved.length} | duplicates skipped: ${duplicates.length}`);
+  console.log(`  resolved: ${resolved.length} | unresolved: ${unresolved.length} | duplicates skipped: ${duplicates.length} | blacklisted skipped: ${blacklisted.length}`);
   console.log(`${'='.repeat(78)}\n`);
 
   if (resolved.length) {
@@ -792,7 +949,8 @@ function printSummary({ resolved, unresolved, duplicates }) {
     console.log('  ' + '-'.repeat(90));
     for (const r of resolved) {
       console.log('  ' + String(r.name).substring(0, 22).padEnd(24)
-        + String(r.vendor).padEnd(12) + String(r.jobCount).padEnd(7) + r.careers_url);
+        + String(r.vendor).padEnd(12) + String(r.jobCount).padEnd(7) + r.careers_url
+        + (r.smallBoard ? `  [small board — verify ownership]` : ''));
     }
     console.log('');
   }
@@ -802,6 +960,14 @@ function printSummary({ resolved, unresolved, duplicates }) {
     for (const u of unresolved) {
       const site = u.website ? ` [${u.website}]` : '';
       console.log(`    - ${u.name}${site}: ${u.reason}`);
+    }
+    console.log('');
+  }
+
+  if (blacklisted.length) {
+    console.log('  Skipped — on data/blacklist.md (never added):');
+    for (const b of blacklisted) {
+      console.log(`    - ${b.name} (matched "${b.entry}")${b.reason ? `: ${b.reason}` : ''}`);
     }
     console.log('');
   }
@@ -914,6 +1080,12 @@ function runSelfTest() {
   const q = renderPortalEntry({ name: 'Foo: Bar', careers_url: 'https://jobs.ashbyhq.com/foo' });
   check(q.includes('name: "Foo: Bar"'), 'renderPortalEntry quotes name with colon');
 
+  // small-board flag (#4772): advisory field + `# verify:` comment, only when flagged
+  const sb = flagSmallBoards([{ name: 'A', jobCount: 1 }, { name: 'B', jobCount: 6 }]);
+  check(sb[0].smallBoard === true && sb[1].smallBoard === undefined, 'flagSmallBoards flags only boards at or under the threshold');
+  check(renderPortalEntry({ name: 'A', careers_url: 'https://x', smallBoard: true, jobCount: 1 }).includes('# verify:'), 'renderPortalEntry adds # verify: for a small board');
+  check(!renderPortalEntry({ name: 'B', careers_url: 'https://x', jobCount: 6 }).includes('# verify:'), 'renderPortalEntry omits # verify: for a larger board');
+
   // dedupeAgainstPortals
   const existing = [{ name: 'Adyen', careers_url: 'https://job-boards.greenhouse.io/adyen/' }];
   const d1 = dedupeAgainstPortals([{ name: 'Adyen', careers_url: 'x' }], existing);
@@ -932,7 +1104,7 @@ function runSelfTest() {
   check(inserted.startsWith('title_filter:\n  positive: [a]\n'), 'insert preserves leading bytes');
   check(inserted.includes('job_boards:\n  - name: Foo\n'), 'insert preserves trailing block');
   // idempotency via dedupe: the same board already present → nothing fresh → no insert
-  const parsed = yaml.load(inserted);
+  const parsed = loadYaml(inserted);
   const again = dedupeAgainstPortals([{ name: 'New', careers_url: 'https://jobs.lever.co/new' }], parsed.tracked_companies);
   check(again.fresh.length === 0, 'insert is idempotent through dedupe');
 
@@ -974,10 +1146,11 @@ function runSelfTest() {
 // ── CLI arg parsing ──────────────────────────────────────────────────
 
 // --write is the explicit opt-in to modify portals.yml (a user-layer file);
-// without it the run is preview-only. --dry-run is accepted as a harmless alias
-// for "don't write" (the default) so an older invocation never surprises anyone.
-const KNOWN_FLAGS = ['--in', '--vendors', '--write', '--dry-run', '--summary', '--self-test', '--help', '-h'];
-const VALUE_FLAGS = ['--in', '--vendors'];
+// without it the run is preview-only. --dry-run means "don't write": alone it
+// restates the default, and next to --write it wins, so a run that asks for a
+// dry run never touches portals.yml.
+const KNOWN_FLAGS = ['--in', '--vendors', '--small-threshold', '--write', '--dry-run', '--summary', '--self-test', '--help', '-h'];
+const VALUE_FLAGS = ['--in', '--vendors', '--small-threshold'];
 
 function parseArgs(argv) {
   const args = argv.slice(2);
@@ -1028,13 +1201,24 @@ function parseArgs(argv) {
   // Positional args (not flags, not a consumed flag value) are company names.
   const names = args.filter((a, idx) => !a.startsWith('-') && !consumedValueIndices.has(idx));
 
+  // Same shape check as audit-portals.mjs: a non-negative number, 0 = off.
+  const rawThreshold = valueOf('--small-threshold');
+  const smallThreshold = rawThreshold === null ? DEFAULT_SMALL_THRESHOLD : Number(rawThreshold);
+  if (!Number.isFinite(smallThreshold) || smallThreshold < 0 || String(rawThreshold).trim() === '') {
+    console.error(`Error: --small-threshold expects a non-negative number, got "${rawThreshold}"`);
+    process.exit(1);
+  }
+
   return {
+    smallThreshold,
     inPath: valueOf('--in'),
     vendors,
     includeWorkday,
-    // Preview by default; only --write may touch portals.yml. --dry-run is an
-    // accepted no-op alias (it just reaffirms the default).
-    write: args.includes('--write'),
+    // Preview by default; only --write may touch portals.yml, and --dry-run
+    // overrides it. Only --write was read before, so `--write --dry-run` wrote
+    // portals.yml.
+    write: args.includes('--write') && !args.includes('--dry-run'),
+    dryRun: args.includes('--dry-run'),
     summary: args.includes('--summary'),
     selfTest: args.includes('--self-test'),
     names,
@@ -1065,54 +1249,86 @@ async function main() {
     // zero-company run gets the documented envelope, not undefined fields.
     const out = {
       metadata: {
-        resolved: 0, unresolved: 0, duplicatesSkipped: 0, fresh: 0, freshWritten: 0,
+        resolved: 0, unresolved: 0, duplicatesSkipped: 0, blacklistedSkipped: 0, fresh: 0, freshWritten: 0,
         written: false, previewOnly: true, portalsPath: PORTALS_PATH, warnings,
       },
-      resolved: [], unresolved: [],
+      resolved: [], unresolved: [], blacklisted: [],
     };
     if (opts.summary) printSummary({ resolved: [], unresolved: [], duplicates: [] });
     else console.log(JSON.stringify(out, null, 2));
     process.exit(0);
   }
 
-  const { resolved, unresolved } = await runDiscovery(companies, { vendors: opts.vendors, includeWorkday: opts.includeWorkday });
+  const blacklist = loadBlacklist(BLACKLIST_PATH);
+  const pre = partitionBlacklisted(companies, blacklist);
+  const discovered = await runDiscovery(pre.allowed, { vendors: opts.vendors, includeWorkday: opts.includeWorkday });
+  const unresolved = discovered.unresolved;
+  // A resolved board's host can hit a domain-scope entry the name did not
+  // (e.g. a company listed under a different name on a blacklisted host).
+  const post = partitionBlacklisted(discovered.resolved, blacklist, (r) => [r.careers_url]);
+  const resolved = post.allowed;
+  const blacklisted = [...pre.blacklisted, ...post.blacklisted];
+  // Advisory only: resolution and exit codes are unchanged (#4772).
+  flagSmallBoards(resolved, opts.smallThreshold);
 
-  // Dedupe resolved matches against the existing tracker.
-  let existingEntries = [];
-  if (existsSync(PORTALS_PATH)) {
-    try {
-      const parsed = yaml.load(readFileSync(PORTALS_PATH, 'utf-8'));
-      existingEntries = Array.isArray(parsed?.tracked_companies) ? parsed.tracked_companies : [];
-    } catch (err) {
-      warnings.push(`portals.yml: could not parse for dedupe — ${err.message}`);
+  // Hold the portals lock across dedupe and replacement so concurrent
+  // --write runs merge their discoveries instead of overwriting each other.
+  const updatePortals = () => {
+    // Dedupe resolved matches against the existing tracker.
+    let existingEntries = [];
+    if (existsSync(PORTALS_PATH)) {
+      try {
+        const parsed = loadYaml(readFileSync(PORTALS_PATH, 'utf-8'));
+        existingEntries = Array.isArray(parsed?.tracked_companies) ? parsed.tracked_companies : [];
+      } catch (err) {
+        warnings.push(`portals.yml: could not parse for dedupe — ${err.message}`);
+      }
     }
-  }
-  const { fresh, duplicates } = dedupeAgainstPortals(resolved, existingEntries);
-  const snippets = fresh.map(renderPortalEntry);
+    const { fresh, duplicates } = dedupeAgainstPortals(resolved, existingEntries);
+    const snippets = fresh.map(renderPortalEntry);
 
-  // Data-contract rule: portals.yml is a USER-LAYER file and is NEVER written
-  // unless the user explicitly opts in with --write. The default is preview —
-  // we print the entries we WOULD add and touch nothing. This mirrors how the
-  // rest of career-ops treats user files (see DATA_CONTRACT.md).
-  let written = false;
-  if (opts.write && fresh.length && existsSync(PORTALS_PATH)) {
-    const current = readFileSync(PORTALS_PATH, 'utf-8');
-    // Write-to-temp-then-rename: atomic on the same filesystem, so a crash
-    // mid-write can't leave the user's portals.yml truncated.
-    const tmpPath = `${PORTALS_PATH}.tmp-${process.pid}`;
-    writeFileSync(tmpPath, insertIntoTrackedCompanies(current, snippets), 'utf-8');
-    renameSyncWithRetry(tmpPath, PORTALS_PATH);
-    written = true;
-  } else if (opts.write && fresh.length && !existsSync(PORTALS_PATH)) {
-    warnings.push(`--write given but portals.yml not found at ${PORTALS_PATH} — printing entries instead`);
-  } else if (!opts.write && fresh.length) {
-    warnings.push(`preview only — ${fresh.length} new entr${fresh.length === 1 ? 'y' : 'ies'} shown in pendingEntries; re-run with --write to append them to portals.yml`);
-  }
+    // Data-contract rule: portals.yml is a USER-LAYER file and is NEVER written
+    // unless the user explicitly opts in with --write. The default is preview —
+    // we print the entries we WOULD add and touch nothing. This mirrors how the
+    // rest of career-ops treats user files (see DATA_CONTRACT.md).
+    let written = false;
+    if (opts.write && fresh.length && existsSync(PORTALS_PATH)) {
+      const current = readFileSync(PORTALS_PATH, 'utf-8');
+      const next = insertIntoTrackedCompanies(current, snippets);
+      if (splicedCorrectly(next, existingEntries.length + fresh.length)) {
+        // Write-to-temp-then-rename: exclusive UUID temp on the same filesystem
+        // prevents predictable-path races and ensures cleanup on failure.
+        const tmpPath = `${PORTALS_PATH}.tmp-${process.pid}-${randomUUID()}`;
+        try {
+          writeFileSync(tmpPath, next, { encoding: 'utf-8', flag: 'wx' });
+          renameSyncWithRetry(tmpPath, PORTALS_PATH);
+          written = true;
+        } finally {
+          rmSync(tmpPath, { force: true });
+        }
+      } else {
+        // A text splice cannot cover every way tracked_companies can be written.
+        // Rather than leave a portals.yml the scanner cannot parse, keep the file
+        // as it is and print the entries for the user to paste.
+        warnings.push(`--write skipped — splicing into ${PORTALS_PATH} would not leave it as valid YAML with ${existingEntries.length + fresh.length} tracked_companies entries; the file is unchanged and the entries are shown in pendingEntries to add by hand`);
+      }
+    } else if (opts.write && fresh.length && !existsSync(PORTALS_PATH)) {
+      warnings.push(`--write given but portals.yml not found at ${PORTALS_PATH} — printing entries instead`);
+    } else if (!opts.write && fresh.length) {
+      const rerun = opts.dryRun ? 'with --write and without --dry-run' : 'with --write';
+      warnings.push(`preview only — ${fresh.length} new entr${fresh.length === 1 ? 'y' : 'ies'} shown in pendingEntries; re-run ${rerun} to append them to portals.yml`);
+    }
+    return { fresh, duplicates, snippets, written };
+  };
+  const { fresh, duplicates, snippets, written } = opts.write
+    ? await withPipelineLock(PORTALS_PATH, updatePortals)
+    : updatePortals();
 
   const metadata = {
     resolved: resolved.length,
     unresolved: unresolved.length,
     duplicatesSkipped: duplicates.length,
+    blacklistedSkipped: blacklisted.length,
     fresh: fresh.length,
     freshWritten: written ? fresh.length : 0,
     written,
@@ -1122,21 +1338,27 @@ async function main() {
   };
 
   if (opts.summary) {
-    printSummary({ resolved, unresolved, duplicates });
+    printSummary({ resolved, unresolved, duplicates, blacklisted });
   } else {
-    const out = { metadata, resolved, unresolved };
+    const out = { metadata, resolved, unresolved, blacklisted };
     // Show the would-be YAML whenever we didn't write it (preview, or --write
     // that couldn't find the file), so the user can paste it manually.
     if (!written) out.pendingEntries = snippets.join('');
     console.log(JSON.stringify(out, null, 2));
   }
-  process.exit(0);
+  // No process.exit(0) here: main() returns, and the process exits 0 once the
+  // event loop drains. On Windows, Node 24 aborts when process.exit() runs right
+  // after a request (nodejs/node#56645): it prints a libuv assertion and exits
+  // with a crash code instead of 0, the crash reported in #3788. Measured
+  // 2026-11-08 on Node 24.14.1: a run that resolved one BambooHR board, or found
+  // no Greenhouse, Ashby or BambooHR board, aborted 4 times out of 4. The exits
+  // earlier in main() run before any request, so they keep process.exit().
 }
 
 // --- Run (CLI only; guarded so the module is safely importable for tests) ---
 if (isMainModule(import.meta.url)) {
   main().catch((err) => {
     console.error(`discover-ats: ${err?.stack || err?.message || err}`);
-    process.exit(1);
+    process.exitCode = 1; // not process.exit(1), for the reason given at the end of main()
   });
 }

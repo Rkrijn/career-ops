@@ -12,6 +12,7 @@
  *
  * Usage:
  *   node mark-pdf-ready.mjs <report#> [--dry-run] [--json]
+ *   node mark-pdf-ready.mjs --help
  *
  * Row resolution is by REPORT NUMBER (the NNN in reports/NNN-{slug}-{date}.md),
  * not the tracker `#` column — those two numbers differ by design (see
@@ -35,14 +36,15 @@
  */
 
 import { readFileSync, existsSync } from 'fs';
-import { dirname } from 'path';
-import { fileURLToPath } from 'url';
 import { extractTrackerReportNumbers, resolveColumns, parseTrackerRow } from './tracker-parse.mjs';
 import {
-  rebuildRow, resolveTrackerPath, writeFileAtomic, CLI_EXIT, makeCliFailWith, acquireTrackerLockForCli,
+  rebuildRow, resolveTrackerPath, writeFileAtomic, CLI_EXIT, makeCliFailWith, makeCliFailUsage, acquireTrackerLockForCli,
 } from './tracker-utils.mjs';
+import { getCareerOpsRoot } from './path-resolver.mjs';
 
-const CAREER_OPS = dirname(fileURLToPath(import.meta.url));
+// The USER's data root, not this file's directory — same defect, same fix as
+// set-status.mjs above it in this change.
+const DATA_ROOT = getCareerOpsRoot();
 
 // LOCK_TIMEOUT is not destructured here — that exit path is raised inside
 // acquireTrackerLockForCli() itself (tracker-utils.mjs), via CLI_EXIT.LOCK_TIMEOUT.
@@ -52,13 +54,33 @@ const USAGE = `Usage: node mark-pdf-ready.mjs <report#> [--dry-run] [--json]
 
   <report#>    The NNN from reports/NNN-{slug}-{date}.md (NOT the tracker # column)
   --dry-run    Resolve and validate, but write nothing
-  --json       Machine-readable output on stdout (errors included)`;
+  --json       Machine-readable output on stdout (errors included)
+  --help, -h   Show this message`;
 
 // ── argument parsing ─────────────────────────────────────────────
 
 const rawArgs = process.argv.slice(2);
+
+// --help and -h print the usage and exit 0, as in set-status.mjs (#4066), so
+// `node mark-pdf-ready.mjs --help` answers instead of failing. The script has
+// no value flags, so neither can be another flag's value. Checked before the
+// loop, which reported --help as an unknown flag and -h as a report number,
+// both at exit 1.
+if (rawArgs.includes('--help') || rawArgs.includes('-h')) {
+  console.log(USAGE);
+  process.exit(EXIT_OK);
+}
+
 const positional = [];
 const flags = { dryRun: false, json: false };
+
+// Before the parse loop: failUsage runs on the first bad token, and a const
+// is not hoisted the way the previous function declaration was.
+const failUsage = makeCliFailUsage({
+  argv: rawArgs,
+  usage: USAGE,
+  defaultMessage: 'Expected 1 argument: <report#>',
+});
 
 for (const a of rawArgs) {
   if (a === '--dry-run') { flags.dryRun = true; }
@@ -77,24 +99,6 @@ const [reportSelector] = positional;
 // contract can't drift between the two canonical tracker-writer CLIs.
 const failWith = makeCliFailWith(flags.json);
 
-/**
- * Print usage (plus an optional specific complaint) and exit 1.
- *
- * @param {string|null} message - What was wrong with the invocation, if known.
- * @returns {never}
- */
-function failUsage(message) {
-  const msg = message ?? 'Expected 1 argument: <report#>';
-  if (rawArgs.includes('--json')) {
-    console.log(JSON.stringify({ error: msg, code: 'usage' }));
-    console.error(`❌ ${msg}`);
-  } else {
-    if (message) console.error(`❌ ${message}\n`);
-    console.error(USAGE);
-  }
-  process.exit(EXIT_USAGE);
-}
-
 if (!/^\d+$/.test(reportSelector)) {
   failUsage(`"${reportSelector}" is not a valid report number`);
 }
@@ -102,7 +106,7 @@ const targetReportNum = parseInt(reportSelector, 10);
 
 // ── tracker access ───────────────────────────────────────────────
 
-const APPS_FILE = resolveTrackerPath(CAREER_OPS);
+const APPS_FILE = resolveTrackerPath(DATA_ROOT);
 if (!existsSync(APPS_FILE)) {
   failWith(EXIT_NOT_FOUND, 'no-tracker', `No tracker found at ${APPS_FILE}`);
 }
@@ -162,7 +166,8 @@ if (changed && !flags.dryRun) {
   const parts = lines[target.lineIdx].split('|').map(s => s.trim());
   while (parts.length <= colmap.pdf) parts.push('');
   parts[colmap.pdf] = '✅';
-  lines[target.lineIdx] = rebuildRow(parts);
+  // Keep the CR of a CRLF tracker; the trimmed cells dropped it.
+  lines[target.lineIdx] = lines[target.lineIdx].endsWith('\r') ? rebuildRow(parts) + '\r' : rebuildRow(parts);
   try {
     writeFileAtomic(APPS_FILE, lines.join('\n'));
   } catch (err) {
